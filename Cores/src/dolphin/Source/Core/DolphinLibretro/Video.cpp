@@ -106,6 +106,18 @@ void Init()
   std::string renderer = Libretro::Options::GetCached<std::string>(
     Libretro::Options::gfx_settings::RENDERER);
 
+#ifdef __APPLE__
+  // Starkade: Dolphin's own Metal backend, drawing into the frontend's layer (no OpenGL or Vulkan in between).
+  metal_layer = nullptr;
+  if (renderer == "Hardware" && environ_cb(RETRO_ENVIRONMENT_STARKADE_GET_METAL_LAYER, &metal_layer) && metal_layer)
+  {
+    hw_render.context_type = RETRO_HW_CONTEXT_NONE;
+    Config::SetBase(Config::MAIN_GFX_BACKEND, "Metal");
+    INFO_LOG_FMT(VIDEO, "Video - using the frontend's Metal layer");
+    return;
+  }
+#endif
+
   if (renderer == "Hardware")
   {
     retro_hw_context_type preferred = RETRO_HW_CONTEXT_NONE;
@@ -481,6 +493,7 @@ bool Video_InitializeBackend()
 {
   WindowSystemInfo wsi = {};
   wsi.type = WindowSystemType::Libretro;
+  wsi.render_surface = metal_layer; // the frontend's CAMetalLayer (Starkade); null for every other backend
   // If we don't do this, the ImGui overlay will be
   // really small at high internal resolutions
   // (at least in Vulkan and OpenGL).

@@ -57,6 +57,9 @@ static bool WindowSystemTypeSupportsMetal(WindowSystemType type)
   {
   case WindowSystemType::MacOS:
   case WindowSystemType::Headless:
+#ifdef __LIBRETRO__
+  case WindowSystemType::Libretro: // render_surface is the CAMetalLayer the frontend gave us
+#endif
     return true;
   default:
     return false;

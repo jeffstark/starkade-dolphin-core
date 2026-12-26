@@ -66,7 +66,7 @@
    faulty dynamic detection. gcc is not affected (for now) because it lacks
    the necessary dynamic detection features, so the SDK falls back to
    a codepath that sets both the old and new macro to 1. */
-#if defined(TARGET_OS_MAC) && TARGET_OS_MAC && \
+#if (defined(TARGET_OS_MAC) && !defined(__APPLE__)) && TARGET_OS_MAC && \
   defined(TARGET_OS_OSX) && !TARGET_OS_OSX && \
   (!defined(TARGET_OS_IPHONE) || !TARGET_OS_IPHONE) && \
   (!defined(TARGET_OS_SIMULATOR) || !TARGET_OS_SIMULATOR)

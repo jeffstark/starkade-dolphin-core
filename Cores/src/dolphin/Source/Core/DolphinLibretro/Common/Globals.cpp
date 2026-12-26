@@ -20,5 +20,6 @@ namespace Video
 {
 retro_video_refresh_t video_cb = nullptr;
 struct retro_hw_render_callback hw_render{};
+void* metal_layer = nullptr;
 }  // namespace Video
 }  // namespace Libretro

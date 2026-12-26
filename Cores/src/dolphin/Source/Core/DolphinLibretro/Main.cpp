@@ -148,8 +148,33 @@ cb(RETRO_ENVIRONMENT_SET_SUBSYSTEM_INFO, (void*)subsystems);
   Libretro::Options::SetVariables();
 }
 
+#ifdef STARKADE_PGO_GEN
+// Starkade's profile build only: write the run's counters to Documents/dolphin.profraw every 20 s (the app is killed,
+// never quit, so an exit-time write would never happen). The totals keep growing; the last write is the whole run.
+extern "C" int __llvm_profile_write_file(void);
+extern "C" void __llvm_profile_set_filename(const char*);
+#include <chrono>
+#include <thread>
+#endif
+
 void retro_init(void)
 {
+#ifdef STARKADE_PGO_GEN
+  static bool pgo_started = false;
+  if (!pgo_started)
+  {
+    pgo_started = true;
+    std::thread([] {
+      const std::string path = std::string(getenv("HOME") ? getenv("HOME") : ".") + "/Documents/dolphin.profraw";
+      for (;;)
+      {
+        std::this_thread::sleep_for(std::chrono::seconds(20));
+        __llvm_profile_set_filename(path.c_str());
+        __llvm_profile_write_file();
+      }
+    }).detach();
+  }
+#endif
   uint64_t serialization_quirks = RETRO_SERIALIZATION_QUIRK_MUST_INITIALIZE;
   Libretro::environ_cb(RETRO_ENVIRONMENT_SET_SERIALIZATION_QUIRKS, &serialization_quirks);
 
@@ -551,6 +576,10 @@ void retro_run(void)
   {
     system.GetCPU().RunSingleFrame();
   }
+
+  // Metal (Starkade): the frame is already on the frontend's layer; a null frame says "done, nothing to copy".
+  if (Libretro::Video::metal_layer)
+    Libretro::Video::video_cb(nullptr, Libretro::Video::GetAdjustedBaseWidth(), Libretro::Video::GetAdjustedBaseHeight(), 0);
 
   RETRO_PERFORMANCE_STOP(dolphin_main_func);
 

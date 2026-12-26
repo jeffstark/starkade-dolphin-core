@@ -29,5 +29,9 @@ namespace Video
 {
 extern retro_video_refresh_t video_cb;
 extern struct retro_hw_render_callback hw_render;
+// Starkade (an iOS/tvOS frontend) hands the core a CAMetalLayer through this environment call; the core's Metal
+// backend then draws and presents straight into it, and each frame tells the frontend only that a frame is done.
+constexpr unsigned RETRO_ENVIRONMENT_STARKADE_GET_METAL_LAYER = 0x10000 | 0x5354;
+extern void* metal_layer;
 }  // namespace Video
 }  // namespace Libretro

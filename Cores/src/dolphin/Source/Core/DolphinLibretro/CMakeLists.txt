@@ -125,3 +125,8 @@ if(NINTENDO_SWITCH2)
     VERBATIM
   )
 endif()
+
+if(APPLE)
+  # The Metal backend (Starkade's layer) uses Foundation, Metal and QuartzCore.
+  target_link_libraries(dolphin_libretro PRIVATE "-framework Foundation" "-framework Metal" "-framework QuartzCore")
+endif()

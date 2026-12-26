@@ -49,7 +49,15 @@ void SetSIMDMode(RoundMode rounding_mode, bool non_ieee_mode)
   // "non-IEEE mode". Unfortunately, FEAT_AFP didn't exist until 2020, so we can't count on setting
   // AH actually doing anything. But flushing both inputs and outputs seems to cause less problems
   // than flushing nothing, so let's just set FZ and AH and roll with whatever behavior we get.
+#ifdef IPHONEOS
+  // No JIT on iOS/tvOS: the interpreter is ordinary compiled C++, which assumes AH = 0. On chips
+  // with FEAT_AFP (A17/M3 and newer) AH = 1 changes how that code's own float operations behave
+  // (New Super Mario Bros. Wii's characters turned into stretched polygons on M4 and A19, but
+  // not on an M1, where AH does nothing). Flush with FZ alone, as those older chips do.
+  const u32 flush_to_zero_bits = (non_ieee_mode ? FZ : 0);
+#else
   const u32 flush_to_zero_bits = (non_ieee_mode ? FZ | AH : 0);
+#endif
   static bool afp_warning_shown = false;
   if (!afp_warning_shown && !cpu_info.bAFP && non_ieee_mode)
   {

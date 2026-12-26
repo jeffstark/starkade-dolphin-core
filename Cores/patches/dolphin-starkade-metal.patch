@@ -1,0 +1,296 @@
+diff --git a/Source/Core/Common/ArmFPURoundMode.cpp b/Source/Core/Common/ArmFPURoundMode.cpp
+index d24cecf..8fbdd86 100644
+--- a/Source/Core/Common/ArmFPURoundMode.cpp
++++ b/Source/Core/Common/ArmFPURoundMode.cpp
+@@ -49,7 +49,15 @@ void SetSIMDMode(RoundMode rounding_mode, bool non_ieee_mode)
+   // "non-IEEE mode". Unfortunately, FEAT_AFP didn't exist until 2020, so we can't count on setting
+   // AH actually doing anything. But flushing both inputs and outputs seems to cause less problems
+   // than flushing nothing, so let's just set FZ and AH and roll with whatever behavior we get.
++#ifdef IPHONEOS
++  // No JIT on iOS/tvOS: the interpreter is ordinary compiled C++, which assumes AH = 0. On chips
++  // with FEAT_AFP (A17/M3 and newer) AH = 1 changes how that code's own float operations behave
++  // (New Super Mario Bros. Wii's characters turned into stretched polygons on M4 and A19, but
++  // not on an M1, where AH does nothing). Flush with FZ alone, as those older chips do.
++  const u32 flush_to_zero_bits = (non_ieee_mode ? FZ : 0);
++#else
+   const u32 flush_to_zero_bits = (non_ieee_mode ? FZ | AH : 0);
++#endif
+   static bool afp_warning_shown = false;
+   if (!afp_warning_shown && !cpu_info.bAFP && non_ieee_mode)
+   {
+diff --git a/Source/Core/Core/CMakeLists.txt b/Source/Core/Core/CMakeLists.txt
+index c4c3095..6c68b6f 100644
+--- a/Source/Core/Core/CMakeLists.txt
++++ b/Source/Core/Core/CMakeLists.txt
+@@ -752,7 +752,7 @@ if(ENABLE_VULKAN)
+   target_link_libraries(core PUBLIC videovulkan)
+ endif()
+ 
+-if(APPLE AND NOT LIBRETRO)
++if(APPLE)
+   target_link_libraries(core PUBLIC videometal)
+ endif()
+ 
+diff --git a/Source/Core/DolphinLibretro/Boot.cpp b/Source/Core/DolphinLibretro/Boot.cpp
+index 95e4293..0076286 100644
+--- a/Source/Core/DolphinLibretro/Boot.cpp
++++ b/Source/Core/DolphinLibretro/Boot.cpp
+@@ -723,7 +723,7 @@ bool retro_load_game(const struct retro_game_info* game)
+   // The hardware renderer was asked for and no hardware context was granted (e.g. no GLES 3): fail the load so the
+   // frontend reports it, rather than run on the null backend behind a black screen.
+   if (Libretro::Options::GetCached<std::string>(Libretro::Options::gfx_settings::RENDERER) == "Hardware" &&
+-      Libretro::Video::hw_render.context_type == RETRO_HW_CONTEXT_NONE)
++      Libretro::Video::hw_render.context_type == RETRO_HW_CONTEXT_NONE && !Libretro::Video::metal_layer)
+   {
+     ERROR_LOG_FMT(VIDEO, "No hardware render context was granted; refusing to load");
+     return false;
+@@ -731,6 +731,16 @@ bool retro_load_game(const struct retro_game_info* game)
+   WindowSystemInfo wsi(WindowSystemType::Libretro, nullptr, nullptr, nullptr);
+   VideoBackendBase::PopulateBackendInfo(wsi);
+   NOTICE_LOG_FMT(VIDEO, "Using GFX backend: {}", Config::Get(Config::MAIN_GFX_BACKEND));
++  if (Libretro::Video::metal_layer)
++  {
++    // No hardware context to reset: the Metal backend starts here, on the frontend's layer.
++    if (!Libretro::Video::Video_InitializeBackend())
++    {
++      ERROR_LOG_FMT(VIDEO, "The Metal backend didn't start on the frontend's layer; refusing to load");
++      return false;
++    }
++    g_context_status.MarkInitialized();
++  }
+ 
+   std::vector<std::string> normalized_game_paths;
+   normalized_game_paths.push_back(Libretro::VFile::NormalizePath(game->path));
+diff --git a/Source/Core/DolphinLibretro/CMakeLists.txt b/Source/Core/DolphinLibretro/CMakeLists.txt
+index 2ef2c9d..eeebefa 100644
+--- a/Source/Core/DolphinLibretro/CMakeLists.txt
++++ b/Source/Core/DolphinLibretro/CMakeLists.txt
+@@ -125,3 +125,8 @@ if(NINTENDO_SWITCH2)
+     VERBATIM
+   )
+ endif()
++
++if(APPLE)
++  # The Metal backend (Starkade's layer) uses Foundation, Metal and QuartzCore.
++  target_link_libraries(dolphin_libretro PRIVATE "-framework Foundation" "-framework Metal" "-framework QuartzCore")
++endif()
+diff --git a/Source/Core/DolphinLibretro/Common/Globals.cpp b/Source/Core/DolphinLibretro/Common/Globals.cpp
+index 2917f0e..ac0070d 100644
+--- a/Source/Core/DolphinLibretro/Common/Globals.cpp
++++ b/Source/Core/DolphinLibretro/Common/Globals.cpp
+@@ -20,5 +20,6 @@ namespace Video
+ {
+ retro_video_refresh_t video_cb = nullptr;
+ struct retro_hw_render_callback hw_render{};
++void* metal_layer = nullptr;
+ }  // namespace Video
+ }  // namespace Libretro
+diff --git a/Source/Core/DolphinLibretro/Common/Globals.h b/Source/Core/DolphinLibretro/Common/Globals.h
+index f77483f..2bb19b9 100644
+--- a/Source/Core/DolphinLibretro/Common/Globals.h
++++ b/Source/Core/DolphinLibretro/Common/Globals.h
+@@ -29,5 +29,9 @@ namespace Video
+ {
+ extern retro_video_refresh_t video_cb;
+ extern struct retro_hw_render_callback hw_render;
++// Starkade (an iOS/tvOS frontend) hands the core a CAMetalLayer through this environment call; the core's Metal
++// backend then draws and presents straight into it, and each frame tells the frontend only that a frame is done.
++constexpr unsigned RETRO_ENVIRONMENT_STARKADE_GET_METAL_LAYER = 0x10000 | 0x5354;
++extern void* metal_layer;
+ }  // namespace Video
+ }  // namespace Libretro
+diff --git a/Source/Core/DolphinLibretro/Main.cpp b/Source/Core/DolphinLibretro/Main.cpp
+index ba27bc7..8dd9287 100644
+--- a/Source/Core/DolphinLibretro/Main.cpp
++++ b/Source/Core/DolphinLibretro/Main.cpp
+@@ -148,8 +148,33 @@ cb(RETRO_ENVIRONMENT_SET_SUBSYSTEM_INFO, (void*)subsystems);
+   Libretro::Options::SetVariables();
+ }
+ 
++#ifdef STARKADE_PGO_GEN
++// Starkade's profile build only: write the run's counters to Documents/dolphin.profraw every 20 s (the app is killed,
++// never quit, so an exit-time write would never happen). The totals keep growing; the last write is the whole run.
++extern "C" int __llvm_profile_write_file(void);
++extern "C" void __llvm_profile_set_filename(const char*);
++#include <chrono>
++#include <thread>
++#endif
++
+ void retro_init(void)
+ {
++#ifdef STARKADE_PGO_GEN
++  static bool pgo_started = false;
++  if (!pgo_started)
++  {
++    pgo_started = true;
++    std::thread([] {
++      const std::string path = std::string(getenv("HOME") ? getenv("HOME") : ".") + "/Documents/dolphin.profraw";
++      for (;;)
++      {
++        std::this_thread::sleep_for(std::chrono::seconds(20));
++        __llvm_profile_set_filename(path.c_str());
++        __llvm_profile_write_file();
++      }
++    }).detach();
++  }
++#endif
+   uint64_t serialization_quirks = RETRO_SERIALIZATION_QUIRK_MUST_INITIALIZE;
+   Libretro::environ_cb(RETRO_ENVIRONMENT_SET_SERIALIZATION_QUIRKS, &serialization_quirks);
+ 
+@@ -552,6 +577,10 @@ void retro_run(void)
+     system.GetCPU().RunSingleFrame();
+   }
+ 
++  // Metal (Starkade): the frame is already on the frontend's layer; a null frame says "done, nothing to copy".
++  if (Libretro::Video::metal_layer)
++    Libretro::Video::video_cb(nullptr, Libretro::Video::GetAdjustedBaseWidth(), Libretro::Video::GetAdjustedBaseHeight(), 0);
++
+   RETRO_PERFORMANCE_STOP(dolphin_main_func);
+ 
+   if (Libretro::Input::g_has_microphone_support)
+diff --git a/Source/Core/DolphinLibretro/Video.cpp b/Source/Core/DolphinLibretro/Video.cpp
+index 83d1810..5c5e549 100644
+--- a/Source/Core/DolphinLibretro/Video.cpp
++++ b/Source/Core/DolphinLibretro/Video.cpp
+@@ -106,6 +106,18 @@ void Init()
+   std::string renderer = Libretro::Options::GetCached<std::string>(
+     Libretro::Options::gfx_settings::RENDERER);
+ 
++#ifdef __APPLE__
++  // Starkade: Dolphin's own Metal backend, drawing into the frontend's layer (no OpenGL or Vulkan in between).
++  metal_layer = nullptr;
++  if (renderer == "Hardware" && environ_cb(RETRO_ENVIRONMENT_STARKADE_GET_METAL_LAYER, &metal_layer) && metal_layer)
++  {
++    hw_render.context_type = RETRO_HW_CONTEXT_NONE;
++    Config::SetBase(Config::MAIN_GFX_BACKEND, "Metal");
++    INFO_LOG_FMT(VIDEO, "Video - using the frontend's Metal layer");
++    return;
++  }
++#endif
++
+   if (renderer == "Hardware")
+   {
+     retro_hw_context_type preferred = RETRO_HW_CONTEXT_NONE;
+@@ -481,6 +493,7 @@ bool Video_InitializeBackend()
+ {
+   WindowSystemInfo wsi = {};
+   wsi.type = WindowSystemType::Libretro;
++  wsi.render_surface = metal_layer; // the frontend's CAMetalLayer (Starkade); null for every other backend
+   // If we don't do this, the ImGui overlay will be
+   // really small at high internal resolutions
+   // (at least in Vulkan and OpenGL).
+diff --git a/Source/Core/VideoBackends/CMakeLists.txt b/Source/Core/VideoBackends/CMakeLists.txt
+index 0efc74f..9d20d6d 100644
+--- a/Source/Core/VideoBackends/CMakeLists.txt
++++ b/Source/Core/VideoBackends/CMakeLists.txt
+@@ -8,7 +8,7 @@ if(WIN32)
+   add_subdirectory(D3D12)
+ endif()
+ 
+-if(APPLE AND NOT LIBRETRO)
++if(APPLE)
+   add_subdirectory(Metal)
+ endif()
+ 
+diff --git a/Source/Core/VideoBackends/Metal/MTLGfx.mm b/Source/Core/VideoBackends/Metal/MTLGfx.mm
+index 4b744fe..78dae0f 100644
+--- a/Source/Core/VideoBackends/Metal/MTLGfx.mm
++++ b/Source/Core/VideoBackends/Metal/MTLGfx.mm
+@@ -21,7 +21,9 @@
+ Metal::Gfx::Gfx(MRCOwned<CAMetalLayer*> layer) : m_layer(std::move(layer))
+ {
+   UpdateActiveConfig();
++#ifndef IPHONEOS
+   [m_layer setDisplaySyncEnabled:g_ActiveConfig.bVSyncActive];
++#endif
+ 
+   SetupSurface();
+   g_state_tracker->FlushEncoders();
+@@ -288,8 +290,10 @@ static MTLTextureType FromAbstract(AbstractTextureType type, bool multisample)
+ {
+   AbstractGfx::OnConfigChanged(bits);
+ 
++#ifndef IPHONEOS
+   if (bits & CONFIG_CHANGE_BIT_VSYNC)
+     [m_layer setDisplaySyncEnabled:g_ActiveConfig.bVSyncActive];
++#endif
+ 
+   if (bits & CONFIG_CHANGE_BIT_ANISOTROPY)
+   {
+diff --git a/Source/Core/VideoBackends/Metal/MTLMain.mm b/Source/Core/VideoBackends/Metal/MTLMain.mm
+index ff8480e..3506c62 100644
+--- a/Source/Core/VideoBackends/Metal/MTLMain.mm
++++ b/Source/Core/VideoBackends/Metal/MTLMain.mm
+@@ -57,6 +57,9 @@ static bool WindowSystemTypeSupportsMetal(WindowSystemType type)
+   {
+   case WindowSystemType::MacOS:
+   case WindowSystemType::Headless:
++#ifdef __LIBRETRO__
++  case WindowSystemType::Libretro: // render_surface is the CAMetalLayer the frontend gave us
++#endif
+     return true;
+   default:
+     return false;
+diff --git a/Source/Core/VideoBackends/Metal/MTLUtil.h b/Source/Core/VideoBackends/Metal/MTLUtil.h
+index 1752c82..db86018 100644
+--- a/Source/Core/VideoBackends/Metal/MTLUtil.h
++++ b/Source/Core/VideoBackends/Metal/MTLUtil.h
+@@ -3,7 +3,9 @@
+ 
+ #pragma once
+ 
++#ifndef IPHONEOS
+ #include <AppKit/NSScreen.h>
++#endif
+ #include <Metal/Metal.h>
+ 
+ #include <vector>
+diff --git a/Source/Core/VideoBackends/Metal/MTLUtil.mm b/Source/Core/VideoBackends/Metal/MTLUtil.mm
+index 9298c5b..17a2d96 100644
+--- a/Source/Core/VideoBackends/Metal/MTLUtil.mm
++++ b/Source/Core/VideoBackends/Metal/MTLUtil.mm
+@@ -78,8 +78,12 @@
+   backend_info->bSupportsPartialMultisampleResolve = false;
+   backend_info->bSupportsDynamicVertexLoader = true;
+   backend_info->bSupportsVSLinePointExpand = true;
++#ifndef IPHONEOS
+   backend_info->bSupportsHDROutput =
+       1.0 < [[NSScreen deepestScreen] maximumPotentialExtendedDynamicRangeColorComponentValue];
++#else
++  backend_info->bSupportsHDROutput = false;
++#endif
+ }
+ 
+ void Metal::Util::PopulateBackendInfoAdapters(BackendInfo* backend_info,
+@@ -552,7 +556,7 @@ fragment float4 is_helper_test() {
+   spirv_cross::CompilerMSL::Options options;
+ #if TARGET_OS_OSX
+   options.platform = spirv_cross::CompilerMSL::Options::macOS;
+-#elif TARGET_OS_IOS
++#elif TARGET_OS_IOS || TARGET_OS_TV // tvOS: the same Metal shading language as iOS
+   options.platform = spirv_cross::CompilerMSL::Options::iOS;
+   // Otherwise SPIRV-Cross will try to compile subgroup ops to quad ops instead
+   // (And crash because there's no quad_min or quad_max)
+diff --git a/Source/Core/VideoCommon/VideoBackendBase.cpp b/Source/Core/VideoCommon/VideoBackendBase.cpp
+index 82cb935..d16fc01 100644
+--- a/Source/Core/VideoCommon/VideoBackendBase.cpp
++++ b/Source/Core/VideoCommon/VideoBackendBase.cpp
+@@ -38,7 +38,7 @@
+ #ifdef HAS_VULKAN
+ #include "VideoBackends/Vulkan/VideoBackend.h"
+ #endif
+-#if defined(__APPLE__) && !defined(__LIBRETRO__)
++#if defined(__APPLE__)
+ #include "VideoBackends/Metal/VideoBackend.h"
+ #endif
+ 
+@@ -223,7 +223,8 @@ const std::vector<std::unique_ptr<VideoBackendBase>>& VideoBackendBase::GetAvail
+     backends.push_back(std::make_unique<Vulkan::VideoBackend>());
+ #endif
+ #endif
+-#if defined(__APPLE__) && !defined(__LIBRETRO__)
++#if defined(__APPLE__)
++    // (In a libretro build too: Starkade hands the core a CAMetalLayer to draw into.)
+     backends.emplace(backends.begin(), std::make_unique<Metal::VideoBackend>());
+ #endif
+ #ifdef HAS_OPENGL
