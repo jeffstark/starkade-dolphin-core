@@ -577,6 +577,8 @@ void CommandProcessorManager::SetCpControlRegister()
   if (m_fifo.bFF_GPReadEnable.load(std::memory_order_relaxed) && !m_cp_ctrl_reg.GPReadEnable)
   {
     m_system.GetFifo().SyncGPUForRegisterAccess();
+    // Starkade: on its own thread the GPU can be behind, and a game that moves the FIFO next loses what it hadn't read.
+    m_system.GetFifo().FlushGpu();
   }
   m_fifo.bFF_GPReadEnable.store(m_cp_ctrl_reg.GPReadEnable, std::memory_order_relaxed);
   m_fifo.bFF_BPInt.store(m_cp_ctrl_reg.BPInt, std::memory_order_relaxed);

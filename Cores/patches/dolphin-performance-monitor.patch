@@ -1,0 +1,140 @@
+diff -ru a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
+@@ -278,8 +278,7 @@
+ 
+ bool CachedInterpreter::UseFastOps() const
+ {
+-  return !IsDebuggingEnabled() && !IsProfilingEnabled() &&
+-         (m_ppc_state.feature_flags & FEATURE_FLAG_PERFMON) == 0;
++  return !IsDebuggingEnabled() && !IsProfilingEnabled();
+ }
+ 
+ void CachedInterpreter::UpdateAnalyzerOptions()
+@@ -297,6 +296,21 @@
+   Write(FastOps::Exit, &operands, sizeof(operands));
+ }
+ 
++void CachedInterpreter::WriteMonitor(u32 end)
++{
++  if ((m_ppc_state.feature_flags & FEATURE_FLAG_PERFMON) == 0 || end <= m_monitored)
++    return;
++  FastOps::MonitorOperands operands = {js.downcountAmount - m_monitored_cycles, 0, 0};
++  for (; m_monitored < end; ++m_monitored)
++  {
++    const auto flags = m_code_buffer[m_monitored].opinfo->flags;
++    operands.load_stores += (flags & FL_LOADSTORE) != 0;
++    operands.floats += (flags & FL_USE_FPU) != 0;
++  }
++  m_monitored_cycles = js.downcountAmount;
++  Write(FastOps::Monitor, &operands, sizeof(operands));
++}
++
+ u32 CachedInterpreter::WriteFast(u32 index)
+ {
+   using namespace FastOps;
+@@ -311,6 +325,8 @@
+     Write(NeedFPU<CheckHaltOperands, CheckFPU>, &operands, sizeof(operands));
+     js.firstFPInstructionFound = true;
+   }
++  if (op.canEndBlock)
++    WriteMonitor(index + 1);
+ 
+   if (!check_exceptions && !op.branchIsIdleLoop)
+   {
+@@ -348,6 +364,7 @@
+         if (both)
+         {
+           js.downcountAmount = downcount;
++          WriteMonitor(index + 2);
+           Write(both, &operands, sizeof(operands));
+           return 2;
+         }
+@@ -384,6 +401,7 @@
+         {
+           add_cycles(3);
+           leave.downcount = js.downcountAmount;
++          WriteMonitor(index + 3);
+           Write(Return, &leave, sizeof(leave));
+           return 0;
+         }
+@@ -543,6 +561,7 @@
+ 
+   if (UseFastOps())
+   {
++    m_monitored = m_monitored_cycles = 0;
+     for (u32 i = 0; i < code_block.m_num_instructions;)
+     {
+       js.op = &m_code_buffer[i];
+@@ -558,6 +577,7 @@
+         if (hook.type == HLE::HookType::Replace)
+         {
+           js.downcountAmount += js.st.numCycles;
++          WriteMonitor(i + 1);
+           WriteFastExit(js.downcountAmount);
+           return !HasWriteFailed();
+         }
+@@ -570,6 +590,7 @@
+     }
+ 
+     // The last instruction can go on to the next one.
++    WriteMonitor(code_block.m_num_instructions);
+     const FastOps::BranchOperands operands = {nextPC, js.downcountAmount, 0, 0};
+     Write(FastOps::Branch<false>, &operands, sizeof(operands));
+     return !HasWriteFailed();
+diff -ru a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.h b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.h
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.h
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.h
+@@ -66,10 +66,15 @@
+   bool HandleFunctionHooking(u32 address);
+   void WriteEndBlock();
+ 
+-  // Whether blocks use the fast handlers. Not while debugging, profiling or counting performance.
++  // Whether blocks use the fast handlers. Not while debugging or profiling.
+   bool UseFastOps() const;
+   void UpdateAnalyzerOptions();
+   void WriteFastExit(u32 downcount);
++  // Counts the instructions before end that aren't counted yet, if the performance monitor is on.
++  // Before anything that can leave the block.
++  void WriteMonitor(u32 end);
++  u32 m_monitored = 0;
++  u32 m_monitored_cycles = 0;
+   // Writes the instruction at index with fast handlers where there are some. Returns how many
+   // instructions that took, or 0 when the block ends here.
+   u32 WriteFast(u32 index);
+diff -ru a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterFastOps.h b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterFastOps.h
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterFastOps.h
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterFastOps.h
+@@ -158,6 +158,32 @@
+ }
+ inline constexpr Op STOP = Stop;
+ 
++// Counts for the performance monitor, just before the block can end. Some games leave it running
++// (F-Zero GX). The same sums as PowerPC::UpdatePerformanceMonitor.
++struct MonitorOperands
++{
++  u32 cycles, load_stores, floats;
++  u32 : 32;
++};
++inline s32 Monitor(State& s, const void* p)
++{
++  const auto& o = *static_cast<const MonitorOperands*>(p);
++  const UReg_MMCR0 control0 = MMCR0(s);
++  const UReg_MMCR1 control1 = MMCR1(s);
++  const u32 select2 = control0.PMC2SELECT, select3 = control1.PMC3SELECT;
++  s.spr[SPR_PMC1] += control0.PMC1SELECT == 1 ? o.cycles : 0;
++  s.spr[SPR_PMC2] += select2 == 1 ? o.cycles : select2 == 11 ? o.load_stores : 0;
++  s.spr[SPR_PMC3] += select3 == 1 ? o.cycles : select3 == 11 ? o.floats : 0;
++  s.spr[SPR_PMC4] += control1.PMC4SELECT == 1 ? o.cycles : 0;
++  if ((control0.PMC1INTCONTROL && s32(s.spr[SPR_PMC1]) < 0) ||
++      (control0.PMCINTCONTROL &&
++       s32(s.spr[SPR_PMC2] | s.spr[SPR_PMC3] | s.spr[SPR_PMC4]) < 0)) [[unlikely]]
++  {
++    s.Exceptions |= EXCEPTION_PERFORMANCE_MONITOR;
++  }
++  FAST_NEXT(MonitorOperands);
++}
++
+ // Where to go on after a branch to target: the next block, or STOP when it isn't built yet or the
+ // time slice is over.
+ [[gnu::always_inline]] inline const void* Leave(State& s, u32 target, u32 downcount)

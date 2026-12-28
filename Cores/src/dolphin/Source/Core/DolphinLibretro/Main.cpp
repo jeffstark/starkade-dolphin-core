@@ -569,7 +569,6 @@ void retro_run(void)
 
   if (system.IsDualCoreMode())
   {
-    Core::DoFrameStep(system);
     system.GetFifo().RunGpuLoop();
   }
   else

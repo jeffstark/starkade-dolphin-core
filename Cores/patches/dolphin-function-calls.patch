@@ -1,0 +1,257 @@
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
+@@ -353,6 +353,55 @@
+         }
+       }
+       const bool memory = !jo.memcheck && !m_accurate_cpu_cache_enabled;
++      if (memory && MayStartRun(op.inst))
++      {
++        UGeckoInstruction run[MAX_WORDS] = {op.inst};
++        u32 count = 1;
++        for (; count < MAX_WORDS && index + count < code_block.m_num_instructions; ++count)
++        {
++          const PPCAnalyst::CodeOp& next = m_code_buffer[index + count];
++          if (next.skip || HLE::TryReplaceFunction(m_ppc_symbol_db, next.address,
++                                                   PowerPC::CoreMode::JIT))
++          {
++            break;
++          }
++          run[count] = next.inst;
++        }
++        const auto add_cycles = [&](u32 instructions) {
++          for (u32 i = 1; i < instructions; ++i)
++            js.downcountAmount += m_code_buffer[index + i].opinfo->num_cycles;
++        };
++        Operands enter;
++        if (count >= 2 && PickEnter(run[0], run[1], &enter))
++        {
++          add_cycles(2);
++          Write(Enter, &enter, sizeof(enter));
++          return 2;
++        }
++        ReturnOperands leave = {};
++        if (count >= 3 && !m_code_buffer[index + 2].branchIsIdleLoop &&
++            PickReturn(run[0], run[1], run[2], &leave))
++        {
++          add_cycles(3);
++          leave.downcount = js.downcountAmount;
++          Write(Return, &leave, sizeof(leave));
++          return 0;
++        }
++        count = CountWords(run, count);
++        add_cycles(count);
++        const auto write = [&]<u32 n>() {
++          WordsOperands<n> operands;
++          const Op handler = PickWords<n>(run, &operands);
++          Write(handler, &operands, sizeof(operands));
++          return n;
++        };
++        if (count == 2)
++          return write.template operator()<2>();
++        if (count == 3)
++          return write.template operator()<3>();
++        if (count == 4)
++          return write.template operator()<4>();
++      }
+       const Choice choice = Pick(op.inst, memory, m_fprf && op.wantsFPRF);
+       if (choice.op)
+       {
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterFastOps.h
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterFastOps.h
+@@ -13,6 +13,7 @@
+ 
+ #pragma once
+ 
++#include <algorithm>
+ #include <array>
+ #include <bit>
+ #include <cmath>
+@@ -65,6 +66,21 @@
+ };
+ static_assert(sizeof(CompareBranchOperands) == 32);
+ 
++// Neighboring lwz or stw on one base register, as functions save and restore registers.
++constexpr u32 MAX_WORDS = 4;
++template <u32 count>
++struct WordsOperands
++{
++  u32 imm;  // the lowest displacement
++  u16 a;
++  u16 size;  // bytes from the lowest word to the end of the highest
++  u16 d[count];
++  u16 offset[count];
++  UGeckoInstruction inst[count];
++};
++static_assert(sizeof(WordsOperands<2>) == 24 && sizeof(WordsOperands<3>) == 32 &&
++              sizeof(WordsOperands<4>) == 40);
++
+ // What the handlers need besides PowerPCState. There's one emulated CPU.
+ struct Context
+ {
+@@ -610,6 +626,76 @@
+   NEXT;
+ }
+ 
++// One at a time: another page, a device or the gather pipe.
++template <u32 count, bool store>
++[[gnu::noinline]] void WordsSlow(State& s, const WordsOperands<count>& o)
++{
++  for (u32 i = 0; i < count; ++i)
++  {
++    if (store && Store<u32>(s, Gpr(s, o.a) + o.imm + o.offset[i], Gpr(s, o.d[i])))
++      continue;
++    Interpreter::GetInterpreterOp(o.inst[i])(*g.interpreter, o.inst[i]);
++  }
++}
++
++template <u32 count, bool store>
++s32 Words(State& s, const void* p)
++{
++  const auto& o = *static_cast<const WordsOperands<count>*>(p);
++  if (u8* const host = Host(s, Gpr(s, o.a) + o.imm, o.size)) [[likely]]
++  {
++#pragma clang loop unroll(full)
++    for (u32 i = 0; i < count; ++i)
++    {
++      if constexpr (store)
++      {
++        const u32 value = Common::swap32(Gpr(s, o.d[i]));
++        std::memcpy(host + o.offset[i], &value, sizeof(value));
++      }
++      else
++      {
++        Gpr(s, o.d[i]) = Load<u32>(host + o.offset[i]);
++      }
++    }
++  }
++  else
++  {
++    WordsSlow<count, store>(s, o);
++  }
++  FAST_NEXT(WordsOperands<count>);
++}
++
++// A function's start: mflr d and stwu a, imm(a), in either order.
++inline s32 Enter(State& s, const void* p)
++{
++  const Operands& o = Get(p);
++  Gpr(s, o.d) = LR(s);
++  const u32 old = Gpr(s, o.a);
++  if (!Store<u32>(s, old + o.imm, old)) [[unlikely]]
++    SLOW;
++  Gpr(s, o.a) = old + o.imm;
++  NEXT;
++}
++
++struct ReturnOperands
++{
++  u32 imm;
++  u32 downcount;
++  u16 d, a;
++  u32 : 32;
++};
++static_assert(sizeof(ReturnOperands) == 16);
++
++// A function's end: mtlr d and addi a, a, imm, in either order, then blr.
++inline s32 Return(State& s, const void* p)
++{
++  const auto& o = *static_cast<const ReturnOperands*>(p);
++  const u32 target = Gpr(s, o.d);
++  LR(s) = target;
++  Gpr(s, o.a) += o.imm;
++  LEAVE(target & ~3, o.downcount);
++}
++
+ // ConvertToDouble, with the host's conversion where it gives the same bits.
+ [[gnu::always_inline]] inline u64 SingleToDouble(u32 x)
+ {
+@@ -1123,6 +1209,89 @@
+   return nullptr;
+ }
+ 
++constexpr u32 MFLR = 0x7c0802a6, MTLR = 0x7c0803a6, BLR = 0x4e800020;
++inline bool IsLR(UGeckoInstruction inst, u32 op)
++{
++  return (inst.hex & ~0x03e00000) == op;
++}
++
++// The first instruction of something the handlers below do together.
++inline bool MayStartRun(UGeckoInstruction inst)
++{
++  return inst.OPCD == 32 || inst.OPCD == 36 || inst.OPCD == 37 || IsLR(inst, MFLR) ||
++         IsLR(inst, MTLR) || (inst.OPCD == 14 && inst.RD == inst.RA);
++}
++
++inline bool PickEnter(UGeckoInstruction first, UGeckoInstruction second, Operands* o)
++{
++  if (IsLR(second, MFLR))
++    std::swap(first, second);
++  if (!IsLR(first, MFLR) || second.OPCD != 37 || second.RS != second.RA || second.RA == 0 ||
++      first.RD == second.RA)
++  {
++    return false;
++  }
++  *o = {GprOffset(first.RD), GprOffset(second.RA), 0, 0, u32(s32{second.SIMM_16}), second};
++  return true;
++}
++
++inline bool PickReturn(UGeckoInstruction first, UGeckoInstruction second, UGeckoInstruction third,
++                       ReturnOperands* o)
++{
++  if (IsLR(second, MTLR))
++    std::swap(first, second);
++  if (!IsLR(first, MTLR) || second.OPCD != 14 || second.RD != second.RA || second.RA == 0 ||
++      first.RS == second.RA || third.hex != BLR)
++  {
++    return false;
++  }
++  o->imm = u32(s32{second.SIMM_16});
++  o->d = GprOffset(first.RS);
++  o->a = GprOffset(second.RA);
++  return true;
++}
++
++// How many of these instructions, from the first, one Words handler does.
++inline u32 CountWords(const UGeckoInstruction* inst, u32 count)
++{
++  const u32 op = inst[0].OPCD;
++  if ((op != 32 && op != 36) || inst[0].RA == 0)
++    return 1;
++  s32 low = inst[0].SIMM_16, high = low;
++  u32 n = 1;
++  for (; n < count && inst[n].OPCD == op && inst[n].RA == inst[0].RA; ++n)
++  {
++    if (op == 32 && inst[n - 1].RD == inst[0].RA)  // the base register changed
++      break;
++    low = std::min<s32>(low, inst[n].SIMM_16);
++    high = std::max<s32>(high, inst[n].SIMM_16);
++    if (high - low > 0x1000)
++      break;
++  }
++  return n;
++}
++
++template <u32 count>
++Op PickWords(const UGeckoInstruction* inst, WordsOperands<count>* o)
++{
++  s32 low = inst[0].SIMM_16, high = low;
++  for (u32 i = 1; i < count; ++i)
++  {
++    low = std::min<s32>(low, inst[i].SIMM_16);
++    high = std::max<s32>(high, inst[i].SIMM_16);
++  }
++  o->imm = u32(low);
++  o->a = GprOffset(inst[0].RA);
++  o->size = u16(high - low + 4);
++  for (u32 i = 0; i < count; ++i)
++  {
++    o->d[i] = GprOffset(inst[i].RD);
++    o->offset[i] = u16(inst[i].SIMM_16 - low);
++    o->inst[i] = inst[i];
++  }
++  return inst[0].OPCD == 32 ? Words<count, false> : Words<count, true>;
++}
++
+ // A comparison and the plain conditional branch after it, on the same CR field.
+ inline Op PickCompareBranch(UGeckoInstruction compare, UGeckoInstruction branch, u32 branch_address,
+                             u32 downcount, CompareBranchOperands* o)

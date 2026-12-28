@@ -3,6 +3,7 @@
 
 #include "Core/PowerPC/CachedInterpreter/CachedInterpreter.h"
 
+#include <algorithm>
 #include <span>
 #include <sstream>
 #include <utility>
@@ -18,9 +19,11 @@
 #include "Core/HLE/HLE.h"
 #include "Core/HW/CPU.h"
 #include "Core/Host.h"
+#include "Core/PowerPC/CachedInterpreter/CachedInterpreterFastOps.h"
 #include "Core/PowerPC/Gekko.h"
 #include "Core/PowerPC/Interpreter/Interpreter.h"
 #include "Core/PowerPC/Jit64Common/Jit64Constants.h"
+#include "Core/PowerPC/JitInterface.h"
 #include "Core/PowerPC/PPCAnalyst.h"
 #include "Core/PowerPC/PowerPC.h"
 #include "Core/System.h"
@@ -34,6 +37,13 @@ CachedInterpreter::~CachedInterpreter() = default;
 void CachedInterpreter::Init()
 {
   RefreshConfig();
+  UpdateAnalyzerOptions();
+
+  FastOps::g.interpreter = &m_system.GetInterpreter();
+  FastOps::g.mmu = &m_system.GetMMU();
+  FastOps::g.gpfifo = &m_system.GetGPFifo();
+  // The game before this one left its blocks here, and their memory is gone.
+  std::fill_n(FastOps::g.entries.get(), FastOps::Context::ENTRIES, FastOps::Context::Entry{});
 
   AllocCodeSpace(CODE_SIZE);
   ResetFreeMemoryRanges();
@@ -59,6 +69,12 @@ void CachedInterpreter::ExecuteOneBlock()
   {
     Jit(m_ppc_state.pc);
     return;
+  }
+  if (UseFastOps())
+  {
+    // From now on, other blocks find this one by themselves.
+    const u32 pc = m_ppc_state.pc;
+    FastOps::g.Find(pc) = {FastOps::Context::Key(pc, m_ppc_state.feature_flags), normal_entry};
   }
 
   auto& ppc_state = m_ppc_state;
@@ -97,6 +113,7 @@ void CachedInterpreter::Run()
     // Start new timing slice
     // NOTE: Exceptions may change PC
     core_timing.Advance();
+    m_system.GetJitInterface().UpdateMembase();
 
     do
     {
@@ -109,6 +126,7 @@ void CachedInterpreter::SingleStep()
 {
   // Enter new timing slice
   m_system.GetCoreTiming().Advance();
+  m_system.GetJitInterface().UpdateMembase();
   ExecuteOneBlock();
 }
 
@@ -251,6 +269,193 @@ void CachedInterpreter::WriteEndBlock()
   }
 }
 
+void CachedInterpreter::ForgetFastBlock(const JitBlock& block)
+{
+  auto& entry = FastOps::g.Find(block.effectiveAddress);
+  if (entry.code == block.normalEntry)
+    entry = {};
+}
+
+bool CachedInterpreter::UseFastOps() const
+{
+  return !IsDebuggingEnabled() && !IsProfilingEnabled();
+}
+
+void CachedInterpreter::UpdateAnalyzerOptions()
+{
+  // Go on past a conditional branch instead of starting a new block.
+  if (IsDebuggingEnabled() || IsProfilingEnabled())
+    analyzer.ClearOption(PPCAnalyst::PPCAnalyzer::OPTION_CONDITIONAL_CONTINUE);
+  else
+    analyzer.SetOption(PPCAnalyst::PPCAnalyzer::OPTION_CONDITIONAL_CONTINUE);
+}
+
+void CachedInterpreter::WriteFastExit(u32 downcount)
+{
+  const FastOps::BranchOperands operands = {0, downcount, 0, 0};
+  Write(FastOps::Exit, &operands, sizeof(operands));
+}
+
+void CachedInterpreter::WriteMonitor(u32 end)
+{
+  if ((m_ppc_state.feature_flags & FEATURE_FLAG_PERFMON) == 0 || end <= m_monitored)
+    return;
+  FastOps::MonitorOperands operands = {js.downcountAmount - m_monitored_cycles, 0, 0};
+  for (; m_monitored < end; ++m_monitored)
+  {
+    const auto flags = m_code_buffer[m_monitored].opinfo->flags;
+    operands.load_stores += (flags & FL_LOADSTORE) != 0;
+    operands.floats += (flags & FL_USE_FPU) != 0;
+  }
+  m_monitored_cycles = js.downcountAmount;
+  Write(FastOps::Monitor, &operands, sizeof(operands));
+}
+
+u32 CachedInterpreter::WriteFast(u32 index)
+{
+  using namespace FastOps;
+  const PPCAnalyst::CodeOp& op = m_code_buffer[index];
+  const bool load_store = (op.opinfo->flags & FL_LOADSTORE) != 0;
+  const bool check_exceptions = (jo.memcheck && load_store) ||
+                                (!op.canEndBlock && ShouldHandleFPExceptionForInstruction(&op));
+
+  if (!js.firstFPInstructionFound && (op.opinfo->flags & FL_USE_FPU) != 0)
+  {
+    const CheckHaltOperands operands = {m_system.GetPowerPC(), op.address, js.downcountAmount};
+    Write(NeedFPU<CheckHaltOperands, CheckFPU>, &operands, sizeof(operands));
+    js.firstFPInstructionFound = true;
+  }
+  if (op.canEndBlock)
+    WriteMonitor(index + 1);
+
+  if (!check_exceptions && !op.branchIsIdleLoop)
+  {
+    if (op.canEndBlock)
+    {
+      BranchOperands operands;
+      bool may_continue;
+      if (op.inst.OPCD == 31 && op.inst.SUBOP10 == 146)  // mtmsr; the interpreter's own follows
+      {
+        operands = {op.address + 4, js.downcountAmount, 0, GprOffset(op.inst.RS)};
+        Write(MoveToMSR, &operands, sizeof(operands));
+      }
+      if (const Op branch =
+              PickBranch(op.inst, op.address, js.downcountAmount, &operands, &may_continue))
+      {
+        Write(branch, &operands, sizeof(operands));
+        return may_continue ? 1 : 0;
+      }
+    }
+    else
+    {
+      if (IsNop(op.inst))
+        return 1;
+      if (index + 1 < code_block.m_num_instructions)
+      {
+        const PPCAnalyst::CodeOp& next = m_code_buffer[index + 1];
+        CompareBranchOperands operands;
+        const u32 downcount = js.downcountAmount + next.opinfo->num_cycles;
+        const Op both = next.branchIsIdleLoop || next.skip ||
+                                HLE::TryReplaceFunction(m_ppc_symbol_db, next.address,
+                                                        PowerPC::CoreMode::JIT) ?
+                            nullptr :
+                            PickCompareBranch(op.inst, next.inst, next.address, downcount,
+                                              &operands);
+        if (both)
+        {
+          js.downcountAmount = downcount;
+          WriteMonitor(index + 2);
+          Write(both, &operands, sizeof(operands));
+          return 2;
+        }
+      }
+      const bool memory = !jo.memcheck && !m_accurate_cpu_cache_enabled;
+      if (memory && MayStartRun(op.inst))
+      {
+        UGeckoInstruction run[MAX_WORDS] = {op.inst};
+        u32 count = 1;
+        for (; count < MAX_WORDS && index + count < code_block.m_num_instructions; ++count)
+        {
+          const PPCAnalyst::CodeOp& next = m_code_buffer[index + count];
+          if (next.skip || HLE::TryReplaceFunction(m_ppc_symbol_db, next.address,
+                                                   PowerPC::CoreMode::JIT))
+          {
+            break;
+          }
+          run[count] = next.inst;
+        }
+        const auto add_cycles = [&](u32 instructions) {
+          for (u32 i = 1; i < instructions; ++i)
+            js.downcountAmount += m_code_buffer[index + i].opinfo->num_cycles;
+        };
+        Operands enter;
+        if (count >= 2 && PickEnter(run[0], run[1], &enter))
+        {
+          add_cycles(2);
+          Write(Enter, &enter, sizeof(enter));
+          return 2;
+        }
+        ReturnOperands leave = {};
+        if (count >= 3 && !m_code_buffer[index + 2].branchIsIdleLoop &&
+            PickReturn(run[0], run[1], run[2], &leave))
+        {
+          add_cycles(3);
+          leave.downcount = js.downcountAmount;
+          WriteMonitor(index + 3);
+          Write(Return, &leave, sizeof(leave));
+          return 0;
+        }
+        count = CountWords(run, count);
+        add_cycles(count);
+        const auto write = [&]<u32 n>() {
+          WordsOperands<n> operands;
+          const Op handler = PickWords<n>(run, &operands);
+          Write(handler, &operands, sizeof(operands));
+          return n;
+        };
+        if (count == 2)
+          return write.template operator()<2>();
+        if (count == 3)
+          return write.template operator()<3>();
+        if (count == 4)
+          return write.template operator()<4>();
+      }
+      const Choice choice = Pick(op.inst, memory, m_fprf && op.wantsFPRF);
+      if (choice.op)
+      {
+        Write(choice.op, &choice.operands, sizeof(choice.operands));
+        return 1;
+      }
+    }
+  }
+
+  const InterpretOperands plain = {m_system.GetInterpreter(),
+                                   Interpreter::GetInterpreterOp(op.inst), op.address, op.inst};
+  if (check_exceptions)
+  {
+    using Checked = InterpretAndCheckExceptionsOperands;
+    const Checked operands = {plain, m_system.GetPowerPC(), js.downcountAmount};
+    Write(op.canEndBlock ? Chain<Checked, InterpretAndCheckExceptions<true>> :
+                           Chain<Checked, InterpretAndCheckExceptions<false>>,
+          &operands, sizeof(operands));
+  }
+  else
+  {
+    Write(op.canEndBlock ? Chain<InterpretOperands, Interpret<true>> :
+                           Chain<InterpretOperands, Interpret<false>>,
+          &plain, sizeof(plain));
+  }
+  if (!op.canEndBlock)
+    return 1;
+  if (op.branchIsIdleLoop)
+  {
+    const CheckIdleOperands operands = {m_system.GetCoreTiming(), js.blockStart};
+    Write(Chain<CheckIdleOperands, CheckIdle>, &operands, sizeof(operands));
+  }
+  WriteFastExit(js.downcountAmount);
+  return 0;
+}
+
 bool CachedInterpreter::SetEmitterStateToFreeCodeRegion()
 {
   const auto free = m_free_ranges.by_size_begin();
@@ -354,6 +559,43 @@ bool CachedInterpreter::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
   auto& cpu = m_system.GetCPU();
   auto& breakpoints = power_pc.GetBreakPoints();
 
+  if (UseFastOps())
+  {
+    m_monitored = m_monitored_cycles = 0;
+    for (u32 i = 0; i < code_block.m_num_instructions;)
+    {
+      js.op = &m_code_buffer[i];
+      js.compilerPC = js.op->address;
+      js.downcountAmount += js.op->opinfo->num_cycles;
+
+      const auto hook =
+          HLE::TryReplaceFunction(m_ppc_symbol_db, js.compilerPC, PowerPC::CoreMode::JIT);
+      if (hook)
+      {
+        const HLEFunctionOperands operands = {m_system, js.compilerPC, hook.hook_index};
+        Write(FastOps::Chain<HLEFunctionOperands, HLEFunction>, &operands, sizeof(operands));
+        if (hook.type == HLE::HookType::Replace)
+        {
+          js.downcountAmount += js.st.numCycles;
+          WriteMonitor(i + 1);
+          WriteFastExit(js.downcountAmount);
+          return !HasWriteFailed();
+        }
+      }
+
+      const u32 written = js.op->skip ? 1 : WriteFast(i);
+      if (written == 0)
+        return !HasWriteFailed();
+      i += written;
+    }
+
+    // The last instruction can go on to the next one.
+    WriteMonitor(code_block.m_num_instructions);
+    const FastOps::BranchOperands operands = {nextPC, js.downcountAmount, 0, 0};
+    Write(FastOps::Branch<false>, &operands, sizeof(operands));
+    return !HasWriteFailed();
+  }
+
   if (IsProfilingEnabled())
     Write(StartProfiledBlock, {js.curBlock->profile_data.get()});
 
@@ -456,6 +698,7 @@ void CachedInterpreter::ClearCache()
   ClearCodeSpace();
   ResetFreeMemoryRanges();
   RefreshConfig();
+  UpdateAnalyzerOptions();
   Host_JitCacheInvalidation();
 }
 

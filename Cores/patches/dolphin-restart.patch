@@ -1,0 +1,21 @@
+diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
+index 4ec79ad..daab21f 100644
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include "Core/PowerPC/CachedInterpreter/CachedInterpreter.h"
+ 
++#include <algorithm>
+ #include <span>
+ #include <sstream>
+ #include <utility>
+@@ -41,6 +42,8 @@ void CachedInterpreter::Init()
+   FastOps::g.interpreter = &m_system.GetInterpreter();
+   FastOps::g.mmu = &m_system.GetMMU();
+   FastOps::g.gpfifo = &m_system.GetGPFifo();
++  // The game before this one left its blocks here, and their memory is gone.
++  std::fill_n(FastOps::g.entries.get(), FastOps::Context::ENTRIES, FastOps::Context::Entry{});
+ 
+   AllocCodeSpace(CODE_SIZE);
+   ResetFreeMemoryRanges();

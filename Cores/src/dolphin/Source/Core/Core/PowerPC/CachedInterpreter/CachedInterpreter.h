@@ -53,6 +53,9 @@ public:
   std::size_t DisassembleNearCode(const JitBlock& block, std::ostream& stream) const override;
   std::size_t DisassembleFarCode(const JitBlock& block, std::ostream& stream) const override;
 
+  // Blocks jump straight to each other (see CachedInterpreterFastOps.h); this one is going away.
+  static void ForgetFastBlock(const JitBlock& block);
+
   JitBaseBlockCache* GetBlockCache() override { return &m_block_cache; }
   const char* GetName() const override { return "Cached Interpreter"; }
   const CommonAsmRoutinesBase* GetAsmRoutines() override { return nullptr; }
@@ -62,6 +65,19 @@ private:
 
   bool HandleFunctionHooking(u32 address);
   void WriteEndBlock();
+
+  // Whether blocks use the fast handlers. Not while debugging or profiling.
+  bool UseFastOps() const;
+  void UpdateAnalyzerOptions();
+  void WriteFastExit(u32 downcount);
+  // Counts the instructions before end that aren't counted yet, if the performance monitor is on.
+  // Before anything that can leave the block.
+  void WriteMonitor(u32 end);
+  u32 m_monitored = 0;
+  u32 m_monitored_cycles = 0;
+  // Writes the instruction at index with fast handlers where there are some. Returns how many
+  // instructions that took, or 0 when the block ends here.
+  u32 WriteFast(u32 index);
 
   // Finds a free memory region and sets the code emitter to point at that region.
   // Returns false if no free memory region can be found.

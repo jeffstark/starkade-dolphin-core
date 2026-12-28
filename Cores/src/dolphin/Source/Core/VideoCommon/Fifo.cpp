@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <cstring>
+#include <utility>
 
 #include "Common/Assert.h"
 #include "Common/BlockingLoop.h"
@@ -16,6 +17,7 @@
 
 #include "Core/Config/MainSettings.h"
 #include "Core/ConfigManager.h"
+#include "Core/Core.h"
 #include "Core/CoreTiming.h"
 #include "Core/HW/GPFifo.h"
 #include "Core/HW/Memmap.h"
@@ -303,11 +305,25 @@ void FifoManager::ResetVideoBuffer()
 // Purpose: Keep the Core HW updated about the CPU-GPU distance
 void FifoManager::RunGpuLoop()
 {
-  m_gpu_mainloop.Run(
-      [this] {
 #ifdef __LIBRETRO__
-        if (m_stop_gpu_loop_requested.load())
+  bool started = false;
+#endif
+  m_gpu_mainloop.Run(
+      [&] {
+#ifdef __LIBRETRO__
+        // Starkade: the CPU's frame starts from inside the loop. Started before it, the CPU could finish the frame with no
+        // GPU to wait for, and a game that then moved the FIFO lost what it had sent. A stop asked for before this frame is
+        // left over: a frame can end twice, the second time after the loop has gone. Obeyed, it ended this loop at once, the
+        // CPU ran alone and asked for the next left-over stop, and so on for every frame.
+        if (!std::exchange(started, true))
+        {
+          m_stop_gpu_loop_requested.store(false);
+          Core::DoFrameStep(m_system);
+        }
+        else if (m_stop_gpu_loop_requested.load())
+        {
           m_gpu_mainloop.Stop(Common::BlockingLoop::StopMode::NonBlock);
+        }
 #endif
 
         // Run events from the CPU thread.
@@ -409,9 +425,6 @@ void FifoManager::RunGpuLoop()
         }
       },
       100);
-#ifdef __LIBRETRO__
-  m_stop_gpu_loop_requested.store(false);
-#endif
 }
 
 void FifoManager::FlushGpu()

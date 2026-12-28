@@ -3,6 +3,7 @@
 
 #include "Core/PowerPC/CachedInterpreter/CachedInterpreterBlockCache.h"
 
+#include "Core/PowerPC/CachedInterpreter/CachedInterpreter.h"
 #include "Core/PowerPC/CachedInterpreter/CachedInterpreterEmitter.h"
 #include "Core/PowerPC/JitCommon/JitBase.h"
 
@@ -38,4 +39,5 @@ void CachedInterpreterBlockCache::WriteDestroyBlock(const JitBlock& block)
 {
   CachedInterpreterEmitter emitter(block.normalEntry, block.near_end);
   emitter.Write(CachedInterpreterEmitter::PoisonCallback);
+  CachedInterpreter::ForgetFastBlock(block);
 }

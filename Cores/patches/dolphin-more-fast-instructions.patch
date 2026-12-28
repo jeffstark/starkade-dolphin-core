@@ -1,0 +1,262 @@
+diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
+index daab21f..415a22f 100644
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
+@@ -318,6 +318,11 @@ u32 CachedInterpreter::WriteFast(u32 index)
+     {
+       BranchOperands operands;
+       bool may_continue;
++      if (op.inst.OPCD == 31 && op.inst.SUBOP10 == 146)  // mtmsr; the interpreter's own follows
++      {
++        operands = {op.address + 4, js.downcountAmount, 0, GprOffset(op.inst.RS)};
++        Write(MoveToMSR, &operands, sizeof(operands));
++      }
+       if (const Op branch =
+               PickBranch(op.inst, op.address, js.downcountAmount, &operands, &may_continue))
+       {
+diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterFastOps.h b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterFastOps.h
+index d1dc3a8..b0d8983 100644
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterFastOps.h
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterFastOps.h
+@@ -230,6 +230,22 @@ s32 BranchToCTR(State& s, const void* p)
+   LEAVE(CTR(s) & ~3, o.downcount);
+ }
+ 
++// mtmsr when only EE and RI change and no exception waits (games turn interrupts off and on all the
++// time). Anything else goes on to the interpreter's own, right after this one. cr is the GPR's offset.
++inline s32 MoveToMSR(State& s, const void* p)
++{
++  const auto& o = *static_cast<const BranchOperands*>(p);
++  constexpr u32 EE_RI = 0x8002;
++  const u32 value = Gpr(s, o.cr);
++  if (((value ^ s.msr.Hex) & ~EE_RI) == 0 && !s.msr.PR && s.Exceptions == 0 && !s.fpscr.FEX &&
++      !s.pagetable_update_pending) [[likely]]
++  {
++    s.msr.Hex = value;
++    LEAVE(o.target, o.downcount);
++  }
++  FAST_NEXT(BranchOperands);
++}
++
+ // ---- Integers
+ 
+ // value's low half is the result, and its sign says less or greater (see ConditionRegister).
+@@ -269,6 +285,17 @@ enum class Int
+   Slw,
+   Srw,
+   Srawi,
++  Sraw,
++  AddC,
++  AddE,
++  AddZE,
++  SubfC,
++  SubfE,
++  SubfZE,
++  MulHW,
++  MulHWU,
++  DivW,
++  DivWU,
+   ExtSB,
+   ExtSH,
+   CntLZ,
+@@ -319,6 +346,12 @@ s32 Integer(State& s, const void* p)
+       r = u32(s32(a) >> o.c);
+       s.SetCarry(s32(a) < 0 && (a & o.imm) != 0);
+     }
++    else if constexpr (op == Int::AddZE || op == Int::SubfZE)
++    {
++      const u64 sum = u64{op == Int::AddZE ? a : ~a} + s.GetCarry();
++      r = u32(sum);
++      s.SetCarry(u32(sum >> 32));
++    }
+     else if constexpr (op == Int::ExtSB)
+       r = u32(s32(s8(a)));
+     else if constexpr (op == Int::ExtSH)
+@@ -350,6 +383,27 @@ s32 Integer(State& s, const void* p)
+         r = ~(a & b);
+       else if constexpr (op == Int::Eqv)
+         r = ~(a ^ b);
++      else if constexpr (op == Int::MulHW)
++        r = u32((s64{s32(a)} * s64{s32(b)}) >> 32);
++      else if constexpr (op == Int::MulHWU)
++        r = u32((u64{a} * b) >> 32);
++      else if constexpr (op == Int::DivW)
++        r = b == 0 || (a == 0x80000000 && b == ~0u) ? u32(s32(a) >> 31) : u32(s32(a) / s32(b));
++      else if constexpr (op == Int::DivWU)
++        r = b == 0 ? 0 : a / b;
++      else if constexpr (op == Int::Sraw)
++      {
++        const s64 value = s64{s32(a)} << 32 >> (b & 0x3f);  // the bits shifted out stay below
++        r = u32(value >> 32);
++        s.SetCarry(value < 0 && u32(value) != 0);
++      }
++      else if constexpr (op == Int::AddC || op == Int::AddE || op == Int::SubfC || op == Int::SubfE)
++      {
++        const u32 carry = op == Int::AddC ? 0 : op == Int::SubfC ? 1 : s.GetCarry();
++        const u64 sum = u64{op == Int::AddC || op == Int::AddE ? a : ~a} + b + carry;
++        r = u32(sum);
++        s.SetCarry(u32(sum >> 32));
++      }
+       else if constexpr (op == Int::Slw)
+         r = u32(u64{a} << (b & 0x3f));
+       else if constexpr (op == Int::Srw)
+@@ -400,6 +454,24 @@ inline s32 MoveSpecial(State& s, const void* p)
+   NEXT;
+ }
+ 
++// Between a GPR and a register only the supervisor may touch, which does nothing else.
++inline s32 MovePrivileged(State& s, const void* p)
++{
++  if (s.msr.PR) [[unlikely]]
++    SLOW;
++  Gpr(s, Get(p).d) = Gpr(s, Get(p).a);
++  NEXT;
++}
++
++// The crand family: bit n of table is the result for a * 2 + b == n.
++template <u32 table>
++s32 ConditionBits(State& s, const void* p)
++{
++  const Operands& o = Get(p);
++  s.cr.SetBit(o.d, table >> (s.cr.GetBit(o.a) * 2 + s.cr.GetBit(o.b)));
++  NEXT;
++}
++
+ // ---- Memory
+ 
+ // The host address of size bytes at address, or null when it isn't plain memory in one page.
+@@ -828,6 +900,23 @@ s32 PairedMerge(State& s, const void* p)
+   NEXT;
+ }
+ 
++template <bool paired>
++s32 FloatSelect(State& s, const void* p)
++{
++  const Operands& o = Get(p);
++  const u64 ps0 = At<u64>(s, At<double>(s, o.a) >= -0.0 ? o.c : o.b);
++  if constexpr (paired)
++  {
++    const u64 ps1 = At<u64>(s, (At<double>(s, o.a + 8) >= -0.0 ? o.c : o.b) + 8);
++    At<PowerPC::PairedSingle>(s, o.d).SetBoth(ps0, ps1);
++  }
++  else
++  {
++    At<PowerPC::PairedSingle>(s, o.d).SetPS0(ps0);
++  }
++  NEXT;
++}
++
+ enum class Sign
+ {
+   Keep,
+@@ -921,6 +1010,16 @@ inline u16 CrOffset(u32 n)
+ {
+   return u16(offsetof(State, cr) + n * sizeof(u64));
+ }
++inline u16 MsrOffset()
++{
++  return u16(offsetof(State, msr));
++}
++// The registers the interpreter's mfspr and mtspr only copy.
++inline bool IsPlainSpr(u32 spr)
++{
++  return spr == SPR_DSISR || spr == SPR_DAR || spr == SPR_SRR0 || spr == SPR_SRR1 ||
++         (spr >= SPR_SPRG0 && spr <= SPR_SPRG3) || (spr >= SPR_GQR0 && spr < SPR_GQR0 + 8);
++}
+ #ifdef __GNUC__
+ #pragma GCC diagnostic pop
+ #endif
+@@ -1191,6 +1290,8 @@ inline Choice Pick(UGeckoInstruction inst, bool memory, bool fprf)
+       return arithmetic(FloatPaired<Fp::NMSub, 0, 1>);
+     case 31:
+       return arithmetic(FloatPaired<Fp::NMAdd, 0, 1>);
++    case 23:
++      return fp(FloatSelect<true>);
+     }
+     return {};
+   case 7:
+@@ -1211,6 +1312,30 @@ inline Choice Pick(UGeckoInstruction inst, bool memory, bool fprf)
+   case 15:
+     return choose(inst.RA ? Integer<Int::AddI, false> : Integer<Int::Load, false>, d, a, 0, 0,
+                   simm << 16);
++  case 19:
++  {
++    const auto bits = [&](Op op) { return choose(op, inst.CRBD, inst.CRBA, inst.CRBB, 0, 0); };
++    switch (inst.SUBOP10)
++    {
++    case 33:
++      return bits(ConditionBits<0b0001>);  // crnor
++    case 129:
++      return bits(ConditionBits<0b0100>);  // crandc
++    case 193:
++      return bits(ConditionBits<0b0110>);  // crxor
++    case 225:
++      return bits(ConditionBits<0b0111>);  // crnand
++    case 257:
++      return bits(ConditionBits<0b1000>);  // crand
++    case 289:
++      return bits(ConditionBits<0b1001>);  // creqv
++    case 417:
++      return bits(ConditionBits<0b1101>);  // crorc
++    case 449:
++      return bits(ConditionBits<0b1110>);  // cror
++    }
++    return {};
++  }
+   case 20:
+     return logic(WithRc<Int::Rlwimi>(inst), MakeRotationMask(inst.MB, inst.ME), inst.SH);
+   case 21:
+@@ -1234,6 +1359,30 @@ inline Choice Pick(UGeckoInstruction inst, bool memory, bool fprf)
+       return compare(Compare<true, false>);
+     case 32:
+       return compare(Compare<false, false>);
++    case 8:
++      return choose(WithRc<Int::SubfC>(inst), d, a, b, 0, 0);
++    case 10:
++      return choose(WithRc<Int::AddC>(inst), d, a, b, 0, 0);
++    case 11:
++      return choose(WithRc<Int::MulHWU>(inst), d, a, b, 0, 0);
++    case 75:
++      return choose(WithRc<Int::MulHW>(inst), d, a, b, 0, 0);
++    case 136:
++      return choose(WithRc<Int::SubfE>(inst), d, a, b, 0, 0);
++    case 138:
++      return choose(WithRc<Int::AddE>(inst), d, a, b, 0, 0);
++    case 200:
++      return choose(WithRc<Int::SubfZE>(inst), d, a, b, 0, 0);
++    case 202:
++      return choose(WithRc<Int::AddZE>(inst), d, a, b, 0, 0);
++    case 459:
++      return choose(WithRc<Int::DivWU>(inst), d, a, b, 0, 0);
++    case 491:
++      return choose(WithRc<Int::DivW>(inst), d, a, b, 0, 0);
++    case 792:
++      return logic(WithRc<Int::Sraw>(inst));
++    case 83:
++      return choose(MovePrivileged, d, MsrOffset(), 0, 0, 0);
+     case 40:
+       return choose(WithRc<Int::Sub>(inst), d, a, b, 0, 0);
+     case 104:
+@@ -1274,10 +1423,11 @@ inline Choice Pick(UGeckoInstruction inst, bool memory, bool fprf)
+     case 467:  // mtspr
+     {
+       const u32 spr = (inst.SPRU << 5) | (inst.SPRL & 0x1F);
+-      if (spr != SPR_LR && spr != SPR_CTR)
++      const bool anyone = spr == SPR_LR || spr == SPR_CTR;
++      if (!anyone && !IsPlainSpr(spr))
+         return {};
+       const bool to_spr = inst.SUBOP10 == 467;
+-      return choose(MoveSpecial, to_spr ? SprOffset(spr) : d, to_spr ? d : SprOffset(spr), 0, 0, 0);
++      return choose(anyone ? MoveSpecial : MovePrivileged, to_spr ? SprOffset(spr) : d, to_spr ? d : SprOffset(spr), 0, 0, 0);
+     }
+     case 23:
+       return load(IntLoad<u32>(inst, Form::X));
+@@ -1425,6 +1575,8 @@ inline Choice Pick(UGeckoInstruction inst, bool memory, bool fprf)
+     }
+     switch (inst.SUBOP5)
+     {
++    case 23:
++      return fp(FloatSelect<false>);
+     case 20:
+       return arithmetic(FloatDouble<Fp::Sub>);
+     case 21:

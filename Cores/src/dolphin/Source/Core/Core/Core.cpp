@@ -19,6 +19,9 @@
 #ifdef _WIN32
 #include <windows.h>
 #endif
+#ifdef __APPLE__
+#include <pthread.h>
+#endif
 
 #include "AudioCommon/AudioCommon.h"
 
@@ -350,6 +353,11 @@ static void CpuThread(Core::System& system, const std::optional<std::string> sav
     Common::SetCurrentThreadName("CPU thread");
   else
     Common::SetCurrentThreadName("CPU-GPU thread");
+
+#ifdef __APPLE__
+  // Keeps the emulated CPU on a performance core.
+  pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
 
 #ifdef USE_ANALYTICS
   // This needs to be delayed until after the video backend is ready.

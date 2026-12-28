@@ -1,0 +1,317 @@
+diff -ru a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
+@@ -308,7 +308,7 @@
+   if (!js.firstFPInstructionFound && (op.opinfo->flags & FL_USE_FPU) != 0)
+   {
+     const CheckHaltOperands operands = {m_system.GetPowerPC(), op.address, js.downcountAmount};
+-    Write(Chain<CheckHaltOperands, CheckFPU>, &operands, sizeof(operands));
++    Write(NeedFPU<CheckHaltOperands, CheckFPU>, &operands, sizeof(operands));
+     js.firstFPInstructionFound = true;
+   }
+ 
+diff -ru a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterFastOps.h b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterFastOps.h
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterFastOps.h
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterFastOps.h
+@@ -141,6 +141,15 @@
+   FAST_CALL(static_cast<const u8*>(p) - sizeof(Op) + distance);
+ }
+ 
++// Before a block's first floating point instruction. The callback raises the exception.
++template <class CallbackOperands, s32 (*callback)(State&, const CallbackOperands&)>
++s32 NeedFPU(State& s, const void* p)
++{
++  if (s.msr.FP) [[likely]]
++    FAST_NEXT(CallbackOperands);
++  FAST_TAIL Chain<CallbackOperands, callback>(s, p);
++}
++
+ // ---- Leaving a block
+ 
+ inline s32 Stop(State&, const void*)
+@@ -889,6 +898,16 @@
+          magnitude == 0;
+ }
+ 
++// FPRF for a result that is a normal number or zero. False for infinity, which a sum can round to.
++[[gnu::always_inline]] inline bool KeepFPRF(State& s, double result)
++{
++  const u64 bits = std::bit_cast<u64>(result);
++  const u32 negative = u32(bits >> 63);
++  s.fpscr.FPRF = result == 0.0 ? Common::PPC_FPCLASS_PZ + (negative << 4) :
++                                 Common::PPC_FPCLASS_PN << negative;
++  return (bits & Common::DOUBLE_EXP) != Common::DOUBLE_EXP;
++}
++
+ template <Fp op>
+ [[gnu::always_inline]] inline bool SingleResult(double a, double b, double c, double* result)
+ {
+@@ -911,7 +930,7 @@
+   }
+ }
+ 
+-template <Fp op>
++template <Fp op, bool fprf>
+ s32 FloatSingle(State& s, const void* p)
+ {
+   const Operands& o = Get(p);
+@@ -919,11 +938,16 @@
+   if (!SingleResult<op>(At<double>(s, o.a), At<double>(s, o.b), At<double>(s, o.c), &result))
+       [[unlikely]]
+     SLOW;
++  if constexpr (fprf)
++  {
++    if (!KeepFPRF(s, result)) [[unlikely]]
++      SLOW;
++  }
+   At<PowerPC::PairedSingle>(s, o.d).Fill(std::bit_cast<u64>(result));
+   NEXT;
+ }
+ 
+-template <Fp op>
++template <Fp op, bool fprf>
+ s32 FloatDouble(State& s, const void* p)
+ {
+   const Operands& o = Get(p);
+@@ -942,12 +966,14 @@
+   const u64 exponent = std::bit_cast<u64>(value) & Common::DOUBLE_EXP;
+   if (exponent == Common::DOUBLE_EXP || (exponent == 0 && value != 0.0)) [[unlikely]]
+     SLOW;
++  if constexpr (fprf)
++    KeepFPRF(s, value);
+   At<PowerPC::PairedSingle>(s, o.d).SetPS0(std::bit_cast<u64>(value));
+   NEXT;
+ }
+ 
+ // c0 and c1 say which half of c each result uses (for ps_muls and ps_madds).
+-template <Fp op, u32 c0, u32 c1>
++template <Fp op, u32 c0, u32 c1, bool fprf>
+ s32 FloatPaired(State& s, const void* p)
+ {
+   const Operands& o = Get(p);
+@@ -958,12 +984,17 @@
+                                     At<double>(s, o.c + c1 * 8), &ps1);
+   if (!(ok0 & ok1)) [[unlikely]]
+     SLOW;
++  if constexpr (fprf)
++  {
++    if (!KeepFPRF(s, ps0)) [[unlikely]]
++      SLOW;
++  }
+   At<PowerPC::PairedSingle>(s, o.d).SetBoth(std::bit_cast<u64>(ps0), std::bit_cast<u64>(ps1));
+   NEXT;
+ }
+ 
+ // ps_sum0 and ps_sum1: a0 + b1 in one half, and c's own half in the other.
+-template <u32 half>
++template <u32 half, bool fprf>
+ s32 PairedSum(State& s, const void* p)
+ {
+   const Operands& o = Get(p);
+@@ -972,6 +1003,11 @@
+   const bool ok1 = ToSingle(At<double>(s, o.c + (1 - half) * 8), &other);
+   if (!(ok0 & ok1)) [[unlikely]]
+     SLOW;
++  if constexpr (fprf)
++  {
++    if (!KeepFPRF(s, sum)) [[unlikely]]
++      SLOW;
++  }
+   At<PowerPC::PairedSingle>(s, o.d).SetBoth(
+       std::bit_cast<u64>(half == 0 ? sum : other), std::bit_cast<u64>(half == 0 ? other : sum));
+   NEXT;
+@@ -1029,12 +1065,18 @@
+   NEXT;
+ }
+ 
+-inline s32 RoundToSingle(State& s, const void* p)
++template <bool fprf>
++s32 RoundToSingle(State& s, const void* p)
+ {
+   const Operands& o = Get(p);
+   double result;
+   if (!ToSingle(At<double>(s, o.b), &result)) [[unlikely]]
+     SLOW;
++  if constexpr (fprf)
++  {
++    if (!KeepFPRF(s, result)) [[unlikely]]
++      SLOW;
++  }
+   At<PowerPC::PairedSingle>(s, o.d).Fill(std::bit_cast<u64>(result));
+   NEXT;
+ }
+@@ -1054,7 +1096,8 @@
+ }
+ 
+ // d is the byte offset of the CR field.
+-inline s32 FloatCompare(State& s, const void* p)
++template <bool fprf>
++s32 FloatCompare(State& s, const void* p)
+ {
+   using CR = PowerPC::ConditionRegister;
+   constexpr u64 LESS = CR::PPCToInternal(PowerPC::CR_LT);
+@@ -1065,6 +1108,11 @@
+   if (std::isunordered(a, b)) [[unlikely]]
+     SLOW;
+   At<u64>(s, o.d) = a < b ? LESS : a > b ? GREATER : EQUAL;
++  if constexpr (fprf)
++  {
++    const FPCC result = a < b ? FPCC::FL : a > b ? FPCC::FG : FPCC::FE;
++    s.fpscr.FPRF = (s.fpscr.FPRF & ~(FPCC_MASK >> FPRF_SHIFT)) | u32(result);
++  }
+   NEXT;
+ }
+ 
+@@ -1399,7 +1447,6 @@
+   const auto logic = [&](Op op, u32 imm = 0, u16 c = 0) { return choose(op, a, d, b, c, imm); };
+   // Floating point instructions that change FPSCR or CR1 have no fast handler.
+   const auto fp = [&](Op op) { return choose(op, fd, fa, fb, fc, 0); };
+-  const auto arithmetic = [&](Op op) { return fprf ? Choice{} : fp(op); };
+   const auto compare = [&](Op op, u32 imm = 0) {
+     return choose(op, CrOffset(inst.CRFD), a, b, 0, imm);
+   };
+@@ -1413,7 +1460,8 @@
+     {
+     case 0:   // ps_cmpu0
+     case 32:  // ps_cmpo0
+-      return fprf ? Choice{} : choose(FloatCompare, CrOffset(inst.CRFD), fa, fb, 0, 0);
++      return choose(fprf ? FloatCompare<true> : FloatCompare<false>, CrOffset(inst.CRFD), fa, fb, 0,
++                    0);
+     case 40:
+       return fp(FloatMove<Sign::Flip, true>);
+     case 72:
+@@ -1434,31 +1482,31 @@
+     switch (inst.SUBOP5)
+     {
+     case 10:
+-      return arithmetic(PairedSum<0>);
++      return fp(fprf ? PairedSum<0, true> : PairedSum<0, false>);
+     case 11:
+-      return arithmetic(PairedSum<1>);
++      return fp(fprf ? PairedSum<1, true> : PairedSum<1, false>);
+     case 12:
+-      return arithmetic(FloatPaired<Fp::Mul, 0, 0>);
++      return fp(fprf ? FloatPaired<Fp::Mul, 0, 0, true> : FloatPaired<Fp::Mul, 0, 0, false>);
+     case 13:
+-      return arithmetic(FloatPaired<Fp::Mul, 1, 1>);
++      return fp(fprf ? FloatPaired<Fp::Mul, 1, 1, true> : FloatPaired<Fp::Mul, 1, 1, false>);
+     case 14:
+-      return arithmetic(FloatPaired<Fp::MAdd, 0, 0>);
++      return fp(fprf ? FloatPaired<Fp::MAdd, 0, 0, true> : FloatPaired<Fp::MAdd, 0, 0, false>);
+     case 15:
+-      return arithmetic(FloatPaired<Fp::MAdd, 1, 1>);
++      return fp(fprf ? FloatPaired<Fp::MAdd, 1, 1, true> : FloatPaired<Fp::MAdd, 1, 1, false>);
+     case 20:
+-      return arithmetic(FloatPaired<Fp::Sub, 0, 1>);
++      return fp(fprf ? FloatPaired<Fp::Sub, 0, 1, true> : FloatPaired<Fp::Sub, 0, 1, false>);
+     case 21:
+-      return arithmetic(FloatPaired<Fp::Add, 0, 1>);
++      return fp(fprf ? FloatPaired<Fp::Add, 0, 1, true> : FloatPaired<Fp::Add, 0, 1, false>);
+     case 25:
+-      return arithmetic(FloatPaired<Fp::Mul, 0, 1>);
++      return fp(fprf ? FloatPaired<Fp::Mul, 0, 1, true> : FloatPaired<Fp::Mul, 0, 1, false>);
+     case 28:
+-      return arithmetic(FloatPaired<Fp::MSub, 0, 1>);
++      return fp(fprf ? FloatPaired<Fp::MSub, 0, 1, true> : FloatPaired<Fp::MSub, 0, 1, false>);
+     case 29:
+-      return arithmetic(FloatPaired<Fp::MAdd, 0, 1>);
++      return fp(fprf ? FloatPaired<Fp::MAdd, 0, 1, true> : FloatPaired<Fp::MAdd, 0, 1, false>);
+     case 30:
+-      return arithmetic(FloatPaired<Fp::NMSub, 0, 1>);
++      return fp(fprf ? FloatPaired<Fp::NMSub, 0, 1, true> : FloatPaired<Fp::NMSub, 0, 1, false>);
+     case 31:
+-      return arithmetic(FloatPaired<Fp::NMAdd, 0, 1>);
++      return fp(fprf ? FloatPaired<Fp::NMAdd, 0, 1, true> : FloatPaired<Fp::NMAdd, 0, 1, false>);
+     case 23:
+       return fp(FloatSelect<true>);
+     }
+@@ -1706,19 +1754,19 @@
+     switch (inst.SUBOP5)
+     {
+     case 20:
+-      return arithmetic(FloatSingle<Fp::Sub>);
++      return fp(fprf ? FloatSingle<Fp::Sub, true> : FloatSingle<Fp::Sub, false>);
+     case 21:
+-      return arithmetic(FloatSingle<Fp::Add>);
++      return fp(fprf ? FloatSingle<Fp::Add, true> : FloatSingle<Fp::Add, false>);
+     case 25:
+-      return arithmetic(FloatSingle<Fp::Mul>);
++      return fp(fprf ? FloatSingle<Fp::Mul, true> : FloatSingle<Fp::Mul, false>);
+     case 28:
+-      return arithmetic(FloatSingle<Fp::MSub>);
++      return fp(fprf ? FloatSingle<Fp::MSub, true> : FloatSingle<Fp::MSub, false>);
+     case 29:
+-      return arithmetic(FloatSingle<Fp::MAdd>);
++      return fp(fprf ? FloatSingle<Fp::MAdd, true> : FloatSingle<Fp::MAdd, false>);
+     case 30:
+-      return arithmetic(FloatSingle<Fp::NMSub>);
++      return fp(fprf ? FloatSingle<Fp::NMSub, true> : FloatSingle<Fp::NMSub, false>);
+     case 31:
+-      return arithmetic(FloatSingle<Fp::NMAdd>);
++      return fp(fprf ? FloatSingle<Fp::NMAdd, true> : FloatSingle<Fp::NMAdd, false>);
+     }
+     return {};
+   case 63:
+@@ -1728,9 +1776,10 @@
+     {
+     case 0:   // fcmpu
+     case 32:  // fcmpo
+-      return fprf ? Choice{} : choose(FloatCompare, CrOffset(inst.CRFD), fa, fb, 0, 0);
++      return choose(fprf ? FloatCompare<true> : FloatCompare<false>, CrOffset(inst.CRFD), fa, fb, 0,
++                    0);
+     case 12:
+-      return arithmetic(RoundToSingle);
++      return fp(fprf ? RoundToSingle<true> : RoundToSingle<false>);
+     case 15:
+       return fp(ToIntegerTruncate);
+     case 40:
+@@ -1747,19 +1796,19 @@
+     case 23:
+       return fp(FloatSelect<false>);
+     case 20:
+-      return arithmetic(FloatDouble<Fp::Sub>);
++      return fp(fprf ? FloatDouble<Fp::Sub, true> : FloatDouble<Fp::Sub, false>);
+     case 21:
+-      return arithmetic(FloatDouble<Fp::Add>);
++      return fp(fprf ? FloatDouble<Fp::Add, true> : FloatDouble<Fp::Add, false>);
+     case 25:
+-      return arithmetic(FloatDouble<Fp::Mul>);
++      return fp(fprf ? FloatDouble<Fp::Mul, true> : FloatDouble<Fp::Mul, false>);
+     case 28:
+-      return arithmetic(FloatDouble<Fp::MSub>);
++      return fp(fprf ? FloatDouble<Fp::MSub, true> : FloatDouble<Fp::MSub, false>);
+     case 29:
+-      return arithmetic(FloatDouble<Fp::MAdd>);
++      return fp(fprf ? FloatDouble<Fp::MAdd, true> : FloatDouble<Fp::MAdd, false>);
+     case 30:
+-      return arithmetic(FloatDouble<Fp::NMSub>);
++      return fp(fprf ? FloatDouble<Fp::NMSub, true> : FloatDouble<Fp::NMSub, false>);
+     case 31:
+-      return arithmetic(FloatDouble<Fp::NMAdd>);
++      return fp(fprf ? FloatDouble<Fp::NMAdd, true> : FloatDouble<Fp::NMAdd, false>);
+     }
+     return {};
+   }
+diff -ru a/Source/Core/Core/PowerPC/Interpreter/Interpreter_FloatingPoint.cpp b/Source/Core/Core/PowerPC/Interpreter/Interpreter_FloatingPoint.cpp
+--- a/Source/Core/Core/PowerPC/Interpreter/Interpreter_FloatingPoint.cpp
++++ b/Source/Core/Core/PowerPC/Interpreter/Interpreter_FloatingPoint.cpp
+@@ -181,7 +181,8 @@
+   const u32 compare_value = static_cast<u32>(compare_result);
+ 
+   // Clear and set the FPCC bits accordingly.
+-  ppc_state.fpscr.FPRF = (ppc_state.fpscr.FPRF & ~FPCC_MASK) | compare_value;
++  // FPCC_MASK is for the whole register, not this field: it cleared nothing.
++  ppc_state.fpscr.FPRF = (ppc_state.fpscr.FPRF & ~(FPCC_MASK >> FPRF_SHIFT)) | compare_value;
+ 
+   ppc_state.cr.SetField(inst.CRFD, compare_value);
+ }
+@@ -216,7 +217,8 @@
+   const u32 compare_value = static_cast<u32>(compare_result);
+ 
+   // Clear and set the FPCC bits accordingly.
+-  ppc_state.fpscr.FPRF = (ppc_state.fpscr.FPRF & ~FPCC_MASK) | compare_value;
++  // FPCC_MASK is for the whole register, not this field: it cleared nothing.
++  ppc_state.fpscr.FPRF = (ppc_state.fpscr.FPRF & ~(FPCC_MASK >> FPRF_SHIFT)) | compare_value;
+ 
+   ppc_state.cr.SetField(inst.CRFD, compare_value);
+ }

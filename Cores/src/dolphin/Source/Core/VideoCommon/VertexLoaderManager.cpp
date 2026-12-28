@@ -4,6 +4,7 @@
 #include "VideoCommon/VertexLoaderManager.h"
 
 #include <algorithm>
+#include <atomic>
 #include <iterator>
 #include <memory>
 #include <mutex>
@@ -32,6 +33,13 @@
 #include "VideoCommon/VertexShaderManager.h"
 #include "VideoCommon/VideoConfig.h"
 #include "VideoCommon/XFMemory.h"
+
+// Vertices drawn since the start, for the app's benchmark: a movie draws next to none.
+static std::atomic<s64> s_vertices_drawn{0};
+extern "C" __attribute__((visibility("default"), used)) s64 starkade_vertices_drawn()
+{
+  return s_vertices_drawn.load(std::memory_order_relaxed);
+}
 
 namespace VertexLoaderManager
 {
@@ -471,6 +479,9 @@ int RunVertices(int vtx_attr_group, OpcodeDecoder::Primitive primitive, int coun
       g_vertex_manager->FlushData(num_loaded, stride);
 
       ADDSTAT(g_stats.this_frame.num_prims, num_loaded);
+      // Only the GPU thread writes it.
+      s_vertices_drawn.store(s_vertices_drawn.load(std::memory_order_relaxed) + num_loaded,
+                             std::memory_order_relaxed);
     } while (count);
 
     INCSTAT(g_stats.this_frame.num_primitive_joins);

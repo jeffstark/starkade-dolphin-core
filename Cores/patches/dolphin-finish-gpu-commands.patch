@@ -1,0 +1,83 @@
+diff --git a/Source/Core/DolphinLibretro/Main.cpp b/Source/Core/DolphinLibretro/Main.cpp
+index 8dd9287d..5834845a 100644
+--- a/Source/Core/DolphinLibretro/Main.cpp
++++ b/Source/Core/DolphinLibretro/Main.cpp
+@@ -569,7 +569,6 @@ void retro_run(void)
+ 
+   if (system.IsDualCoreMode())
+   {
+-    Core::DoFrameStep(system);
+     system.GetFifo().RunGpuLoop();
+   }
+   else
+diff --git a/Source/Core/VideoCommon/CommandProcessor.cpp b/Source/Core/VideoCommon/CommandProcessor.cpp
+index 1dbf466f..9dc25d3b 100644
+--- a/Source/Core/VideoCommon/CommandProcessor.cpp
++++ b/Source/Core/VideoCommon/CommandProcessor.cpp
+@@ -577,6 +577,8 @@ void CommandProcessorManager::SetCpControlRegister()
+   if (m_fifo.bFF_GPReadEnable.load(std::memory_order_relaxed) && !m_cp_ctrl_reg.GPReadEnable)
+   {
+     m_system.GetFifo().SyncGPUForRegisterAccess();
++    // Starkade: on its own thread the GPU can be behind, and a game that moves the FIFO next loses what it hadn't read.
++    m_system.GetFifo().FlushGpu();
+   }
+   m_fifo.bFF_GPReadEnable.store(m_cp_ctrl_reg.GPReadEnable, std::memory_order_relaxed);
+   m_fifo.bFF_BPInt.store(m_cp_ctrl_reg.BPInt, std::memory_order_relaxed);
+diff --git a/Source/Core/VideoCommon/Fifo.cpp b/Source/Core/VideoCommon/Fifo.cpp
+index c4bc5946..475980c5 100644
+--- a/Source/Core/VideoCommon/Fifo.cpp
++++ b/Source/Core/VideoCommon/Fifo.cpp
+@@ -5,6 +5,7 @@
+ 
+ #include <atomic>
+ #include <cstring>
++#include <utility>
+ 
+ #include "Common/Assert.h"
+ #include "Common/BlockingLoop.h"
+@@ -16,6 +17,7 @@
+ 
+ #include "Core/Config/MainSettings.h"
+ #include "Core/ConfigManager.h"
++#include "Core/Core.h"
+ #include "Core/CoreTiming.h"
+ #include "Core/HW/GPFifo.h"
+ #include "Core/HW/Memmap.h"
+@@ -303,11 +305,25 @@ void FifoManager::ResetVideoBuffer()
+ // Purpose: Keep the Core HW updated about the CPU-GPU distance
+ void FifoManager::RunGpuLoop()
+ {
++#ifdef __LIBRETRO__
++  bool started = false;
++#endif
+   m_gpu_mainloop.Run(
+-      [this] {
++      [&] {
+ #ifdef __LIBRETRO__
+-        if (m_stop_gpu_loop_requested.load())
++        // Starkade: the CPU's frame starts from inside the loop. Started before it, the CPU could finish the frame with no
++        // GPU to wait for, and a game that then moved the FIFO lost what it had sent. A stop asked for before this frame is
++        // left over: a frame can end twice, the second time after the loop has gone. Obeyed, it ended this loop at once, the
++        // CPU ran alone and asked for the next left-over stop, and so on for every frame.
++        if (!std::exchange(started, true))
++        {
++          m_stop_gpu_loop_requested.store(false);
++          Core::DoFrameStep(m_system);
++        }
++        else if (m_stop_gpu_loop_requested.load())
++        {
+           m_gpu_mainloop.Stop(Common::BlockingLoop::StopMode::NonBlock);
++        }
+ #endif
+ 
+         // Run events from the CPU thread.
+@@ -409,9 +425,6 @@ void FifoManager::RunGpuLoop()
+         }
+       },
+       100);
+-#ifdef __LIBRETRO__
+-  m_stop_gpu_loop_requested.store(false);
+-#endif
+ }
+ 
+ void FifoManager::FlushGpu()
